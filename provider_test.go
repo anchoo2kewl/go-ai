@@ -231,7 +231,9 @@ func TestChainFallsOverBetweenRealClients(t *testing.T) {
 		t.Fatalf("NewChainFromSlots: %v", err)
 	}
 
-	resp, err := chain.Complete(context.Background(), Request{
+	// NoRetry keeps this about crossing from one real client to the next; the
+	// retry loop over a single client is covered in retry_test.go.
+	resp, err := chain.WithRetry(NoRetry()).Complete(context.Background(), Request{
 		Messages:  []Message{UserText("hello")},
 		MaxTokens: 100,
 	})

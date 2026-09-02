@@ -11,6 +11,7 @@ chain that tries the primary then each backup.
 
 - **One interface** — `Provider` has a single method. Swapping vendors is a config change.
 - **Ordered fallback** — a `Chain` is primary, backup 1, backup 2. `Response.Provider` reports who actually served the call.
+- **Retry before fallback** — a provider that returns 503 under load is tried again, briefly, before the chain gives up on the model you chose and pays someone else.
 - **Fails through for the right reasons** — a 429, a 5xx, a timeout or a dead key moves to the next provider; a 400 does not, because a malformed request will be rejected identically by the backup.
 - **Two clients cover everything** — a native Anthropic Messages client (so Claude vision works properly), and one OpenAI-compatible client covering OpenAI, NVIDIA NIM, DeepSeek, OpenRouter, Groq, Together, Mistral, xAI and Ollama.
 - **Vision** — attach images to a message; both clients inline them, so nothing has to be publicly hosted to be analysed.
@@ -86,6 +87,11 @@ AI_3_BASE_URL=http://localhost:11434/v1
 | `AI_n_API_KEY` | usually | Optional for a local Ollama |
 | `AI_n_BASE_URL` | no | Required for a provider not built in |
 | `AI_n_TIMEOUT_SECONDS` | no | Defaults to 150 |
+| `AI_MAX_ATTEMPTS` | no | Tries per provider, including the first. Defaults to 3; `1` disables retry |
+| `AI_RETRY_BASE_MS` | no | First backoff interval. Defaults to 500 |
+
+The two retry variables are chain-wide rather than per slot — per-slot retry
+budgets are complexity nobody has asked for.
 
 `ChainFromEnvPrefix("ANALYSIS")` reads `ANALYSIS_1_*` instead, for an app
 running more than one chain.
@@ -167,17 +173,50 @@ Anything else works with an explicit `BaseURL`. An unknown provider name with
 no base URL is an error rather than a default — silently falling back to some
 other vendor's endpoint would send your key to a service you never chose.
 
-## Fallback behaviour
+## Retry and fallback
 
-| Failure | Falls through? | Why |
+A failure means one of three things, and conflating them is expensive either
+way: retrying a bad API key adds latency to an answer that was never coming,
+while falling through on a momentary 503 abandons the model you chose and pays
+a different vendor for a worse one.
+
+| Failure | Outcome | Why |
 |---|---|---|
-| Network error, timeout | yes | Another provider may be reachable |
-| 408, 429 | yes | Busy now, not wrong |
-| 5xx | yes | Their problem, not the request's |
-| 401, 402, 403 | yes | A bad or unfunded key says nothing about the next one |
-| 404 | yes | Usually a retired model id — the case a backup exists for |
-| Other 4xx | **no** | The request was rejected on its merits; the backup will reject it identically |
-| Context cancelled | **no** | The caller has already given up |
+| Network error, timeout, dropped connection | **retry**, then fall through | Usually over in a second |
+| 408, 429 | **retry**, then fall through | Busy now, not wrong |
+| 5xx | **retry**, then fall through | Capacity pressure is rarely an outage |
+| 401, 402, 403 | fall through immediately | A key that is bad now will be bad in half a second — but says nothing about the next provider's |
+| 404 | fall through immediately | Usually a retired model id: the case a backup exists for, and one no amount of waiting fixes |
+| Other 4xx (400, 413, 422 …) | **stop** | The request was rejected on its merits; the backup will reject it identically |
+| Context cancelled | **stop** | The caller has already given up |
+
+By default each provider gets three attempts, with roughly 0.5s and 2s of
+backoff — so a blip costs a few seconds rather than the whole request. Backoff
+is exponential with **full jitter**: without it, every caller that hit the same
+outage retries in lockstep and arrives together the moment the provider returns.
+
+A `Retry-After` header is honoured in place of the computed delay, but only up
+to `MaxRetryAfter` (20s). Beyond that the chain falls through instead — a
+provider asking you to wait two minutes is telling you to go elsewhere.
+
+```go
+chain.WithRetry(ai.RetryPolicy{
+	MaxAttempts:   4,
+	BaseDelay:     200 * time.Millisecond,
+	MaxDelay:      5 * time.Second,
+	MaxRetryAfter: 30 * time.Second,
+})
+
+chain.WithRetry(ai.NoRetry())   // one attempt per provider
+
+chain.OnRetry(func(provider string, attempt int, delay time.Duration, err error) {
+	log.Warn("retrying", "provider", provider, "attempt", attempt, "in", delay, "err", err)
+})
+```
+
+`Response.Retries` reports how many retries the answering provider needed, so a
+slot that is struggling is visible rather than showing up only as latency.
+`OnRetry` fires per retry, `OnFallback` once per provider abandoned.
 
 When every provider fails, the error names each one and why.
 
@@ -186,7 +225,8 @@ When every provider fails, the error names each one and why.
 ```
 ai.go            package doc, Request/Response/Message, the Provider interface
 options.go       functional options: WithBaseURL, WithModel, WithTimeout
-chain.go         Chain — ordered fallback and the retry decision
+chain.go         Chain — ordered fallback and the per-provider attempt loop
+retry.go         RetryPolicy, jittered backoff, and the retry/fallthrough/fatal classifier
 anthropic.go     native Claude Messages client
 openaicompat.go  one client for every OpenAI-compatible endpoint
 config.go        Slot, environment-driven chain construction

@@ -215,20 +215,22 @@ func (o *OpenAICompat) Complete(ctx context.Context, req Request) (Response, err
 
 	resp, err := o.client.Do(httpReq)
 	if err != nil {
-		return Response{}, &providerError{provider: o.Name(), message: err.Error()}
+		// A transport failure: refused, reset, timed out. Worth another go.
+		return Response{}, &providerError{provider: o.Name(), message: err.Error(), transient: true}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return Response{}, &providerError{provider: o.Name(), message: err.Error()}
+		return Response{}, &providerError{provider: o.Name(), message: err.Error(), transient: true}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		return Response{}, &providerError{
-			provider: o.Name(),
-			status:   resp.StatusCode,
-			message:  truncate(extractAPIError(raw), 300),
+			provider:   o.Name(),
+			status:     resp.StatusCode,
+			message:    truncate(extractAPIError(raw), 300),
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 

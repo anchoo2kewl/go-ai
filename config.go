@@ -128,12 +128,43 @@ func SlotsFromEnv(prefix string) []Slot {
 // It returns ErrNoProviders when nothing is configured, which a caller can
 // treat as "AI features are off" rather than as a startup failure.
 func ChainFromEnv() (*Chain, error) {
-	return NewChainFromSlots(SlotsFromEnv(EnvPrefix)...)
+	return ChainFromEnvPrefix(EnvPrefix)
 }
 
 // ChainFromEnvPrefix is ChainFromEnv with a custom prefix, for an app running
 // more than one chain (a cheap one for classification, a strong one for
 // analysis, say).
+//
+// Retry is tuned chain-wide rather than per slot — per-slot retry budgets are
+// complexity nobody has asked for:
+//
+//	AI_MAX_ATTEMPTS    total tries per provider, including the first (default 3)
+//	AI_RETRY_BASE_MS   first backoff interval in milliseconds (default 500)
 func ChainFromEnvPrefix(prefix string) (*Chain, error) {
-	return NewChainFromSlots(SlotsFromEnv(prefix)...)
+	chain, err := NewChainFromSlots(SlotsFromEnv(prefix)...)
+	if err != nil {
+		return nil, err
+	}
+	return chain.WithRetry(RetryFromEnv(prefix)), nil
+}
+
+// RetryFromEnv reads the retry policy for a prefix, falling back to
+// DefaultRetryPolicy for anything unset or unparseable.
+func RetryFromEnv(prefix string) RetryPolicy {
+	if prefix == "" {
+		prefix = EnvPrefix
+	}
+	p := DefaultRetryPolicy()
+
+	if raw := strings.TrimSpace(os.Getenv(prefix + "_MAX_ATTEMPTS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			p.MaxAttempts = n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(prefix + "_RETRY_BASE_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			p.BaseDelay = time.Duration(ms) * time.Millisecond
+		}
+	}
+	return p
 }

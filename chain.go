@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
+	"time"
 )
 
 // ErrNoProviders is returned by a chain with nothing configured.
@@ -25,6 +25,10 @@ type Chain struct {
 	// chain moves on — a hook for the app's logging without this package
 	// taking a logger dependency.
 	onFallback func(provider string, err error)
+	// onRetry, when set, is called before each retry of the same provider.
+	onRetry func(provider string, attempt int, delay time.Duration, err error)
+	// retry governs how hard one provider is tried before moving on.
+	retry RetryPolicy
 }
 
 // NewChain builds a chain from providers in priority order. Nil entries are
@@ -36,13 +40,27 @@ func NewChain(providers ...Provider) *Chain {
 			live = append(live, p)
 		}
 	}
-	return &Chain{providers: live}
+	return &Chain{providers: live, retry: DefaultRetryPolicy()}
 }
 
 // OnFallback registers a callback invoked when a provider fails and the chain
 // advances to the next one. It returns the chain for chaining.
 func (c *Chain) OnFallback(fn func(provider string, err error)) *Chain {
 	c.onFallback = fn
+	return c
+}
+
+// OnRetry registers a callback invoked before each retry of the same provider,
+// so a struggling slot is visible rather than showing up only as latency.
+func (c *Chain) OnRetry(fn func(provider string, attempt int, delay time.Duration, err error)) *Chain {
+	c.onRetry = fn
+	return c
+}
+
+// WithRetry replaces the retry policy. Pass NoRetry() to try each provider
+// exactly once.
+func (c *Chain) WithRetry(p RetryPolicy) *Chain {
+	c.retry = p
 	return c
 }
 
@@ -68,12 +86,14 @@ func (c *Chain) Complete(ctx context.Context, req Request) (Response, error) {
 		return Response{}, ErrNoProviders
 	}
 
+	policy := c.retry.normalise()
 	var failures []string
 
 	for i, p := range c.providers {
-		resp, err := p.Complete(ctx, req)
+		resp, retries, err := c.tryProvider(ctx, p, req, policy)
 		if err == nil {
 			resp.Attempts = i + 1
+			resp.Retries = retries
 			if resp.Provider == "" {
 				resp.Provider = p.Name()
 			}
@@ -86,7 +106,7 @@ func (c *Chain) Complete(ctx context.Context, req Request) (Response, error) {
 		if ctx.Err() != nil {
 			return Response{}, fmt.Errorf("ai: %w", ctx.Err())
 		}
-		if !shouldFallback(err) {
+		if classify(err) == dispFatal {
 			return Response{}, err
 		}
 		if c.onFallback != nil {
@@ -97,39 +117,52 @@ func (c *Chain) Complete(ctx context.Context, req Request) (Response, error) {
 	return Response{}, fmt.Errorf("ai: every provider failed (%s)", strings.Join(failures, "; "))
 }
 
-// shouldFallback reports whether err is worth retrying against another
-// provider.
-func shouldFallback(err error) bool {
-	var pe *providerError
-	if errors.As(err, &pe) {
-		switch {
-		case pe.status == 0:
-			// No HTTP status: a transport or decode failure. Another
-			// provider may well work.
-			return true
-		case pe.status == 408 || pe.status == 429:
-			return true
-		case pe.status >= 500:
-			return true
-		case pe.status == 401 || pe.status == 402 || pe.status == 403:
-			// A bad or unfunded key for this provider says nothing about the
-			// next one's, so try it.
-			return true
-		case pe.status == 404:
-			// Usually a retired model id — exactly the case a backup exists
-			// for.
-			return true
-		default:
-			// Any other 4xx means this request was rejected on its merits.
-			// The backup would reject it identically.
-			return false
+// tryProvider runs one provider, retrying it while the failure looks transient.
+//
+// Returns the number of retries spent, so a caller can see that a slot
+// struggled even though the request eventually succeeded.
+func (c *Chain) tryProvider(
+	ctx context.Context, p Provider, req Request, policy RetryPolicy,
+) (Response, int, error) {
+	var lastErr error
+
+	for attempt := 0; attempt < policy.MaxAttempts; attempt++ {
+		resp, err := p.Complete(ctx, req)
+		if err == nil {
+			return resp, attempt, nil
+		}
+		lastErr = err
+
+		// The caller is gone. Stop immediately rather than sleeping on a
+		// request nobody is waiting for.
+		if ctx.Err() != nil {
+			return Response{}, attempt, err
+		}
+		if attempt == policy.MaxAttempts-1 {
+			break
+		}
+		if classify(err) != dispRetry {
+			break
+		}
+
+		delay := policy.backoff(attempt)
+		// A provider that names an interval knows better than our backoff
+		// curve — but only up to a point. Being asked to wait two minutes is
+		// the provider telling us to go somewhere else.
+		if wanted, ok := retryAfterOf(err); ok {
+			if wanted > policy.MaxRetryAfter {
+				break
+			}
+			delay = wanted
+		}
+
+		if c.onRetry != nil {
+			c.onRetry(p.Name(), attempt+1, delay, err)
+		}
+		if serr := policy.Sleep(ctx, delay); serr != nil {
+			return Response{}, attempt, err
 		}
 	}
 
-	// Network-level failures are the clearest case for a fallback.
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
-	}
-	return true
+	return Response{}, policy.MaxAttempts - 1, lastErr
 }

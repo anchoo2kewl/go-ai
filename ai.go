@@ -106,6 +106,10 @@ type Response struct {
 	// Attempts is how many providers were tried, so a caller can tell a clean
 	// first-choice answer from one that fell through to a backup.
 	Attempts int
+	// Retries is how many times the answering provider had to be retried
+	// before it succeeded. Non-zero means a slot is struggling even though the
+	// request ultimately worked — worth surfacing rather than hiding.
+	Retries int
 }
 
 // Provider is one LLM backend.
@@ -150,6 +154,17 @@ type providerError struct {
 	provider string
 	status   int
 	message  string
+	// retryAfter is the interval the provider asked us to wait, from its
+	// Retry-After header. Zero when it did not say.
+	retryAfter time.Duration
+	// transient marks a failure that a moment's wait might survive — a dropped
+	// connection or a read that died mid-body.
+	//
+	// It exists because a zero status means five different things: a transport
+	// failure, but also "no API key configured", "request has no messages" and
+	// other deterministic mistakes. Retrying those only adds latency to an
+	// answer that was never coming, so only the wire-level sites set this.
+	transient bool
 }
 
 func (e *providerError) Error() string {
@@ -161,3 +176,6 @@ func (e *providerError) Error() string {
 
 // Status returns the HTTP status the provider responded with, or 0.
 func (e *providerError) Status() int { return e.status }
+
+// RetryAfter returns the interval the provider asked us to wait, or 0.
+func (e *providerError) RetryAfter() time.Duration { return e.retryAfter }

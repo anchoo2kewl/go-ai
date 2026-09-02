@@ -56,7 +56,9 @@ func TestChainFallsThroughOnRetryableErrors(t *testing.T) {
 		primary := &stubProvider{name: "primary", err: &providerError{provider: "primary", status: status, message: "nope"}}
 		backup := &stubProvider{name: "backup", text: "rescued"}
 
-		resp, err := NewChain(primary, backup).Complete(context.Background(), req())
+		// NoRetry: this test is about which provider answers, not how hard
+		// each one is tried. Retry is covered in retry_test.go.
+		resp, err := NewChain(primary, backup).WithRetry(NoRetry()).Complete(context.Background(), req())
 		if err != nil {
 			t.Errorf("status %d: expected the backup to serve it, got %v", status, err)
 			continue
@@ -92,7 +94,7 @@ func TestChainTriesEveryProviderBeforeGivingUp(t *testing.T) {
 	b := &stubProvider{name: "b", err: &providerError{provider: "b", status: 500}}
 	c := &stubProvider{name: "c", err: &providerError{provider: "c", status: 500}}
 
-	_, err := NewChain(a, b, c).Complete(context.Background(), req())
+	_, err := NewChain(a, b, c).WithRetry(NoRetry()).Complete(context.Background(), req())
 	if err == nil {
 		t.Fatal("expected an error when every provider fails")
 	}
@@ -146,7 +148,7 @@ func TestOnFallbackReportsEachFailure(t *testing.T) {
 	chain := NewChain(
 		&stubProvider{name: "primary", err: &providerError{provider: "primary", status: 429}},
 		&stubProvider{name: "backup", text: "ok"},
-	).OnFallback(func(provider string, _ error) { seen = append(seen, provider) })
+	).WithRetry(NoRetry()).OnFallback(func(provider string, _ error) { seen = append(seen, provider) })
 
 	if _, err := chain.Complete(context.Background(), req()); err != nil {
 		t.Fatalf("Complete: %v", err)

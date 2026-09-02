@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Anthropic default endpoint, version header and model.
@@ -154,21 +156,23 @@ func (a *Anthropic) Complete(ctx context.Context, req Request) (Response, error)
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return Response{}, &providerError{provider: a.Name(), message: err.Error()}
+		// A transport failure: refused, reset, timed out. Worth another go.
+		return Response{}, &providerError{provider: a.Name(), message: err.Error(), transient: true}
 	}
 	defer resp.Body.Close()
 
 	// Cap the read: a broken gateway can otherwise stream HTML forever.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return Response{}, &providerError{provider: a.Name(), message: err.Error()}
+		return Response{}, &providerError{provider: a.Name(), message: err.Error(), transient: true}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		return Response{}, &providerError{
-			provider: a.Name(),
-			status:   resp.StatusCode,
-			message:  truncate(extractAPIError(raw), 300),
+			provider:   a.Name(),
+			status:     resp.StatusCode,
+			message:    truncate(extractAPIError(raw), 300),
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 
@@ -218,6 +222,28 @@ func extractAPIError(raw []byte) string {
 		}
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// parseRetryAfter reads a Retry-After header, which providers send either as
+// a number of seconds or as an HTTP date. Returns 0 when absent or unparseable
+// — an unreadable hint is no worse than no hint.
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func truncate(s string, n int) string {
