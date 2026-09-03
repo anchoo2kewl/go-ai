@@ -116,6 +116,11 @@ type oaResponse struct {
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
+			// ReasoningContent is where a reasoning model puts its working.
+			// Several vendors return the answer only in Content and the
+			// thinking here, but when the budget runs out mid-thought Content
+			// arrives empty and everything the model produced is in here.
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -245,13 +250,28 @@ func (o *OpenAICompat) Complete(ctx context.Context, req Request) (Response, err
 		return Response{}, &providerError{provider: o.Name(), message: "response contained no choices"}
 	}
 
-	text := parsed.Choices[0].Message.Content
+	choice := parsed.Choices[0]
+	text := choice.Message.Content
+
+	// A reasoning model spends part of its budget thinking, and that thinking
+	// comes out of the same allowance as the answer. Run out mid-thought and
+	// the answer field arrives empty with finish_reason "length", while
+	// everything the model actually produced sits in the reasoning field.
+	//
+	// Salvaging it is worthwhile because these models often reason *in* the
+	// requested format — a JSON object the caller asked for is frequently
+	// there in full. ExtractJSON is defensive enough to find it or to fail
+	// cleanly, which beats discarding a paid-for response outright.
+	if strings.TrimSpace(text) == "" && strings.TrimSpace(choice.Message.ReasoningContent) != "" {
+		text = choice.Message.ReasoningContent
+	}
+
 	if strings.TrimSpace(text) == "" {
-		// A reasoning model can spend its whole budget thinking and return
-		// nothing. Saying so beats handing back an empty string.
+		// Nothing usable anywhere. Saying which finish reason caused it is
+		// what turns "the AI failed" into "the token budget was too small".
 		return Response{}, &providerError{
 			provider: o.Name(),
-			message:  "empty completion (finish_reason: " + parsed.Choices[0].FinishReason + ")",
+			message:  "empty completion (finish_reason: " + choice.FinishReason + ")",
 		}
 	}
 

@@ -354,3 +354,83 @@ func TestSlotsFromEnvStopsAtTheFirstGap(t *testing.T) {
 		t.Errorf("chain names = %v", names)
 	}
 }
+
+// A reasoning model spends part of its token budget thinking, and that
+// thinking comes out of the same allowance as the answer. When the budget runs
+// out mid-thought the answer field is empty and everything the model produced
+// is in the reasoning field — which is where a requested JSON object often
+// sits, complete.
+//
+// This is a real production failure: a food photo returned
+// "empty completion (finish_reason: length)" on every attempt, so every
+// request fell through to a backup provider that was itself unresponsive.
+func TestReasoningContentIsSalvagedWhenTheAnswerIsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"",
+			"reasoning_content":"Looking at the plate: {\"kcal\": 540}"},
+			"finish_reason":"length"}],"model":"reasoner"}`))
+	}))
+	defer srv.Close()
+
+	p := NewOpenAICompat("deepseek", "k", WithBaseURL(srv.URL), WithModel("reasoner"))
+	resp, err := p.Complete(context.Background(), Request{
+		Messages:  []Message{UserText("how many calories?")},
+		MaxTokens: 100,
+	})
+	if err != nil {
+		t.Fatalf("a recoverable response was discarded: %v", err)
+	}
+
+	var out struct {
+		Kcal float64 `json:"kcal"`
+	}
+	if err := ExtractJSON(resp.Text, &out); err != nil || out.Kcal != 540 {
+		t.Errorf("could not read the salvaged answer: %v, %+v", err, out)
+	}
+}
+
+func TestEmptyEverywhereStillReportsTheFinishReason(t *testing.T) {
+	// With nothing in either field there is nothing to salvage, and the
+	// finish reason is what turns "the AI failed" into "the budget was too
+	// small" — so it has to survive into the error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","reasoning_content":"  "},
+			"finish_reason":"length"}]}`))
+	}))
+	defer srv.Close()
+
+	p := NewOpenAICompat("deepseek", "k", WithBaseURL(srv.URL), WithModel("m"))
+	_, err := p.Complete(context.Background(), Request{
+		Messages: []Message{UserText("hi")}, MaxTokens: 10,
+	})
+	if err == nil {
+		t.Fatal("an entirely empty completion was accepted")
+	}
+	if !strings.Contains(err.Error(), "length") {
+		t.Errorf("error %q does not name the finish reason", err)
+	}
+}
+
+// The ordinary case must not regress: a model that answers normally is used
+// as-is, and its reasoning is ignored.
+func TestContentWinsOverReasoning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"the real answer",
+			"reasoning_content":"some thinking"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	p := NewOpenAICompat("deepseek", "k", WithBaseURL(srv.URL), WithModel("m"))
+	resp, err := p.Complete(context.Background(), Request{
+		Messages: []Message{UserText("hi")}, MaxTokens: 10,
+	})
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if resp.Text != "the real answer" {
+		t.Errorf("text = %q, want the content field", resp.Text)
+	}
+}
