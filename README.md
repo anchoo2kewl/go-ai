@@ -199,6 +199,15 @@ A `Retry-After` header is honoured in place of the computed delay, but only up
 to `MaxRetryAfter` (20s). Beyond that the chain falls through instead — a
 provider asking you to wait two minutes is telling you to go elsewhere.
 
+**Retry never starves the fallback.** Retry and fallback compete for one
+budget, and a provider that hangs until its own timeout can spend nearly all of
+it in a single attempt. Retrying it then consumes the remainder, and the chain
+never reaches a backup that would have answered in a second — which is the
+whole reason the chain exists. So a retry only happens when the caller's
+deadline can also absorb another attempt afterwards, keeping
+`FallbackReserve` (20s) back for the providers not yet tried. A caller with no
+deadline has no budget to protect and retries normally.
+
 ```go
 chain.WithRetry(ai.RetryPolicy{
 	MaxAttempts:   4,

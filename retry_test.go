@@ -384,3 +384,94 @@ func TestRetryFromEnv(t *testing.T) {
 		t.Errorf("policy = %+v, want the defaults %+v", got, d)
 	}
 }
+
+// hangingProvider blocks until its own timeout expires, the way an
+// unresponsive endpoint does.
+type hangingProvider struct {
+	name  string
+	hang  time.Duration
+	calls int
+}
+
+func (h *hangingProvider) Name() string { return h.name }
+
+func (h *hangingProvider) Complete(ctx context.Context, _ Request) (Response, error) {
+	h.calls++
+	select {
+	case <-time.After(h.hang):
+		// Its own client timeout fired: a wire-level failure, status 0.
+		return Response{}, &providerError{provider: h.name, message: "timeout", transient: true}
+	case <-ctx.Done():
+		return Response{}, ctx.Err()
+	}
+}
+
+// A hanging primary must not consume the whole budget on retries. This is the
+// production failure it was written for: NVIDIA stopped responding, retry
+// burned the caller's three minutes on it, and DeepSeek — which answers in
+// under a second — was never reached.
+func TestRetryDoesNotStarveTheFallback(t *testing.T) {
+	primary := &hangingProvider{name: "primary", hang: 150 * time.Millisecond}
+	backup := &stubProvider{name: "backup", text: "answered in no time"}
+
+	// A budget only a little larger than one primary attempt, scaled down from
+	// the real 150s attempt inside a 180s budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	policy := DefaultRetryPolicy()
+	policy.BaseDelay = time.Millisecond
+	policy.FallbackReserve = 20 * time.Millisecond
+	policy.Sleep = func(_ context.Context, d time.Duration) error {
+		time.Sleep(d)
+		return nil
+	}
+
+	resp, err := NewChain(primary, backup).WithRetry(policy).Complete(ctx, req())
+	if err != nil {
+		t.Fatalf("the chain failed entirely instead of falling back: %v", err)
+	}
+	if resp.Provider != "backup" {
+		t.Errorf("answered by %q, want the backup", resp.Provider)
+	}
+	// One attempt is all the budget allowed. Retrying would have spent the
+	// remainder and left nothing for the backup.
+	if primary.calls != 1 {
+		t.Errorf("primary was called %d times; the budget only had room for 1", primary.calls)
+	}
+}
+
+func TestRetryStillHappensWhenTheBudgetAllowsIt(t *testing.T) {
+	// The reserve must not disable retry outright — a fast, transient failure
+	// inside a generous budget should still be retried.
+	primary := &scriptedProvider{name: "primary", script: []error{fail(503), fail(503)}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+
+	var delays []time.Duration
+	resp, err := NewChain(primary).WithRetry(recordingPolicy(&delays)).Complete(ctx, req())
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if resp.Retries != 2 {
+		t.Errorf("Retries = %d, want 2 — a large budget should permit retry", resp.Retries)
+	}
+}
+
+func TestNoDeadlineStillRetries(t *testing.T) {
+	// A caller with no deadline has no budget to protect, so the reserve
+	// cannot be allowed to suppress retry.
+	primary := &scriptedProvider{name: "primary", script: []error{fail(503)}}
+
+	var delays []time.Duration
+	resp, err := NewChain(primary).
+		WithRetry(recordingPolicy(&delays)).
+		Complete(context.Background(), req())
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if resp.Retries != 1 {
+		t.Errorf("Retries = %d, want 1", resp.Retries)
+	}
+}

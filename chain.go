@@ -127,11 +127,13 @@ func (c *Chain) tryProvider(
 	var lastErr error
 
 	for attempt := 0; attempt < policy.MaxAttempts; attempt++ {
+		started := time.Now()
 		resp, err := p.Complete(ctx, req)
 		if err == nil {
 			return resp, attempt, nil
 		}
 		lastErr = err
+		spent := time.Since(started)
 
 		// The caller is gone. Stop immediately rather than sleeping on a
 		// request nobody is waiting for.
@@ -146,6 +148,21 @@ func (c *Chain) tryProvider(
 		}
 
 		delay := policy.backoff(attempt)
+
+		// Retry must never starve the fallback.
+		//
+		// A provider that hangs until its own timeout burns most of the
+		// caller's budget in one attempt. Retrying it then consumes the rest,
+		// and the chain never reaches a backup that would have answered in a
+		// second — which is the entire reason the chain exists. So a retry
+		// only happens when the budget can also absorb another attempt after
+		// it, using what this attempt cost as the estimate.
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining < spent+delay+policy.FallbackReserve {
+				break
+			}
+		}
 		// A provider that names an interval knows better than our backoff
 		// curve — but only up to a point. Being asked to wait two minutes is
 		// the provider telling us to go somewhere else.

@@ -26,20 +26,34 @@ type RetryPolicy struct {
 	// Beyond it the chain falls through rather than stalling the request: a
 	// provider asking for two minutes is telling you to go elsewhere.
 	MaxRetryAfter time.Duration
+	// FallbackReserve is the time kept back for the providers that have not
+	// been tried yet.
+	//
+	// It exists because retry and fallback compete for one budget. A provider
+	// that hangs to its own timeout can spend nearly all of it in a single
+	// attempt; without a reserve, retrying that provider consumes the
+	// remainder and the chain never reaches a backup that would have answered
+	// immediately. Zero uses DefaultFallbackReserve.
+	FallbackReserve time.Duration
 	// Sleep waits for d or until ctx is done, whichever comes first. Nil means
 	// a real sleep. Injectable so tests do not sit through backoff.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
+
+// DefaultFallbackReserve is how much of the budget is held back for untried
+// providers. Enough for a healthy provider to answer a normal request.
+const DefaultFallbackReserve = 20 * time.Second
 
 // DefaultRetryPolicy is a brief retry, then move on: three attempts with
 // roughly 0.5s and 2s of backoff, so a provider blip costs a few seconds
 // rather than the whole request.
 func DefaultRetryPolicy() RetryPolicy {
 	return RetryPolicy{
-		MaxAttempts:   3,
-		BaseDelay:     500 * time.Millisecond,
-		MaxDelay:      4 * time.Second,
-		MaxRetryAfter: 20 * time.Second,
+		MaxAttempts:     3,
+		BaseDelay:       500 * time.Millisecond,
+		MaxDelay:        4 * time.Second,
+		MaxRetryAfter:   20 * time.Second,
+		FallbackReserve: DefaultFallbackReserve,
 	}
 }
 
@@ -60,6 +74,9 @@ func (p RetryPolicy) normalise() RetryPolicy {
 	}
 	if p.MaxRetryAfter <= 0 {
 		p.MaxRetryAfter = 20 * time.Second
+	}
+	if p.FallbackReserve <= 0 {
+		p.FallbackReserve = DefaultFallbackReserve
 	}
 	if p.Sleep == nil {
 		p.Sleep = sleepCtx
